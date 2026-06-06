@@ -1,0 +1,56 @@
+name: TE Commodity Prices
+
+on:
+  schedule:
+    # 02:30 UTC = 08:00 IST daily
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+    inputs:
+      commodity_ids:
+        description: "Space-separated commodity_ids to run (leave blank for all)"
+        required: false
+        default: ""
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+permissions:
+  contents: read
+
+jobs:
+  scrape-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180   # 93 commodities × ~1 min each ≈ 90 min; 180 gives headroom
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install Chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run TE scraper
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          if [ -n "${{ inputs.commodity_ids }}" ]; then
+            python scrapers/fetch_all_commodities.py ${{ inputs.commodity_ids }}
+          else
+            python scrapers/fetch_all_commodities.py
+          fi

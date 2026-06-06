@@ -1,0 +1,6 @@
+tedata
+selenium
+webdriver-manager
+pandas
+supabase
+python-dotenv
