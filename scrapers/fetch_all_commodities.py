@@ -63,6 +63,17 @@ if _chrome_binary:
         _patched_binary_setter,
     )
 
+# ── tedata CI fix ────────────────────────────────────────────────────────────
+# tedata.__init__ calls os.getlogin() at import time which raises OSError in
+# headless/CI environments (no controlling terminal). Patch it first.
+_orig_getlogin = os.getlogin
+def _safe_getlogin():
+    try:
+        return _orig_getlogin()
+    except OSError:
+        return os.environ.get("USER", os.environ.get("LOGNAME", "runner"))
+os.getlogin = _safe_getlogin  # type: ignore
+
 import tedata as ted  # noqa: E402
 
 load_dotenv()
