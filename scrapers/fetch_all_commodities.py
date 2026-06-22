@@ -27,24 +27,51 @@ import time
 import logging
 from datetime import datetime, timezone
 
+# ── tedata CI fix (MUST be before any tedata import) ────────────────────────
+# tedata.__init__ calls os.getlogin() at import time which raises OSError in
+# headless/CI environments (no controlling terminal). Patch it first.
+_orig_getlogin = os.getlogin
+def _safe_getlogin():
+    try:
+        return _orig_getlogin()
+    except OSError:
+        return os.environ.get("USER", os.environ.get("LOGNAME", "runner"))
+os.getlogin = _safe_getlogin  # type: ignore
+
 import pandas as pd
 from dotenv import load_dotenv
 from supabase import create_client
 
-# ── macOS Chrome path patch ──────────────────────────────────────────────────
-if sys.platform == "darwin":
+# ── Chrome binary path patch (macOS + Linux/CI) ──────────────────────────────
+_CHROME_PATHS = {
+    "darwin": [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ],
+    "linux": [
+        # GitHub Actions — browser-actions/setup-chrome installs here
+        "/opt/hostedtoolcache/setup-chrome/chromium/stable/x64/chrome",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/chromium",
+    ],
+}
+
+_chrome_binary = None
+for _p in _CHROME_PATHS.get(sys.platform, []):
+    if os.path.exists(_p):
+        _chrome_binary = _p
+        break
+
+if _chrome_binary:
     from selenium.webdriver.chrome.options import Options as _ChromeOptions
     _orig_binary_setter = _ChromeOptions.binary_location.fset  # type: ignore
 
-    def _mac_binary_setter(self, value):
-        _orig_binary_setter(
-            self,
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-        )
+    def _patched_binary_setter(self, value):
+        _orig_binary_setter(self, _chrome_binary)  # type: ignore
 
     _ChromeOptions.binary_location = property(  # type: ignore
         _ChromeOptions.binary_location.fget,
-        _mac_binary_setter,
+        _patched_binary_setter,
     )
 
 import tedata as ted  # noqa: E402
@@ -209,12 +236,42 @@ def upsert_catalogue(commodity_id: str, name: str, category: str, unit: str,
     ).execute()
 
 
-def scrape_series(scr, te_slug: str) -> pd.Series:
+def _click_time_button(driver, label: str) -> bool:
+    """Click a time-range button (e.g. '1Y', '5Y', '10Y') on the TE commodity chart."""
+    js = """
+        const label = arguments[0];
+        const container = document.querySelector(
+            '#trading_chart > div > div.iChart-wrapper-footer > div.iChart-menu2-bottom-cnt-horizontal'
+        );
+        if (!container) return false;
+        const allBtns = container.querySelectorAll('div, span, a, button');
+        const btn = Array.from(allBtns).find(
+            el => el.children.length === 0 && el.textContent.trim() === label
+        );
+        if (btn) { btn.click(); return true; }
+        return false;
+    """
+    clicked = driver.execute_script(js, label)
+    if clicked:
+        time.sleep(3)
+    return bool(clicked)
+
+
+def scrape_series(scr, te_slug: str, time_range: str = "10Y") -> pd.Series:
+    """Scrape a commodity series. time_range controls the chart view: '10Y' for
+    weekly historical data, '1Y' for daily data."""
     url = f"https://tradingeconomics.com/commodity/{te_slug}"
     for attempt in range(1, 4):
         try:
             scraped = ted.scrape_chart(scraper=scr, url=url, browser="chrome")
-            series  = scraped.series
+            # tedata always clicks 10Y internally; if we want 1Y, re-click and re-scrape
+            if time_range != "10Y" and scraped is not None:
+                if _click_time_button(scraped.driver, time_range):
+                    log.info(f"    Switched chart to {time_range}")
+                    scraped.series_from_highcharts()
+                else:
+                    log.warning(f"    Could not click {time_range} button, using 10Y data")
+            series = scraped.series
             if series is None or len(series) == 0:
                 raise ValueError("Empty series")
             return series
@@ -232,7 +289,6 @@ def parse_series(series: pd.Series, commodity_id: str) -> list[dict]:
     if not isinstance(series.index, pd.DatetimeIndex):
         series.index = pd.to_datetime(series.index)
 
-    series = series.resample("MS").mean().dropna()
     ingested_at = datetime.now(timezone.utc).isoformat()
     records = []
 
@@ -245,7 +301,7 @@ def parse_series(series: pd.Series, commodity_id: str) -> list[dict]:
             continue
         records.append({
             "commodity_id": commodity_id,
-            "period":       date.strftime("%Y-%m-01"),
+            "period":       date.strftime("%Y-%m-%d"),
             "price_usd":    round(price, 6),
             "price_inr":    None,
             "inr_usd_rate": None,
@@ -261,14 +317,30 @@ def load_to_supabase(records: list[dict], commodity_id: str) -> int:
         log.warning(f"  No records to insert for {commodity_id}")
         return 0
 
-    supabase.table("commodity_prices") \
-        .delete() \
-        .eq("commodity_id", commodity_id) \
+    # Find the latest period already in Supabase for this commodity
+    latest = (
+        supabase.table("commodity_prices")
+        .select("period")
+        .eq("commodity_id", commodity_id)
+        .order("period", desc=True)
+        .limit(1)
         .execute()
+    )
+    cutoff = latest.data[0]["period"] if latest.data else None
+
+    if cutoff:
+        new_records = [r for r in records if r["period"] > cutoff]
+        log.info(f"  Latest in DB: {cutoff} — {len(new_records)} new rows to append")
+    else:
+        new_records = records
+        log.info(f"  No existing data — inserting all {len(new_records)} rows")
+
+    if not new_records:
+        return 0
 
     inserted = 0
-    for i in range(0, len(records), 100):
-        batch = records[i:i + 100]
+    for i in range(0, len(new_records), 100):
+        batch = new_records[i:i + 100]
         try:
             supabase.table("commodity_prices").insert(batch).execute()
             inserted += len(batch)
@@ -278,17 +350,38 @@ def load_to_supabase(records: list[dict], commodity_id: str) -> int:
     return inserted
 
 
+def _has_existing_data(commodity_id: str) -> bool:
+    """Check if Supabase already has price data for this commodity."""
+    result = (
+        supabase.table("commodity_prices")
+        .select("period")
+        .eq("commodity_id", commodity_id)
+        .limit(1)
+        .execute()
+    )
+    return bool(result.data)
+
+
 def process_commodity(scr, commodity_id: str, te_slug: str, name: str,
-                       category: str, unit: str, notes: str | None) -> bool:
+                       category: str, unit: str, notes: str | None,
+                       force_backfill: bool = False) -> bool:
     log.info(f"  [{commodity_id}] Upserting catalogue...")
     upsert_catalogue(commodity_id, name, category, unit, te_slug, notes)
 
-    log.info(f"  [{commodity_id}] Scraping /commodity/{te_slug} ...")
+    has_data = _has_existing_data(commodity_id)
+
+    if force_backfill or not has_data:
+        log.info(f"  [{commodity_id}] {'Forced backfill' if force_backfill else 'No existing data'} — 10Y (weekly)...")
+        time_range = "10Y"
+    else:
+        log.info(f"  [{commodity_id}] Existing data found — daily update with 1Y...")
+        time_range = "1Y"
+
     try:
-        series  = scrape_series(scr, te_slug)
+        series  = scrape_series(scr, te_slug, time_range=time_range)
         records = parse_series(series, commodity_id)
         n       = load_to_supabase(records, commodity_id)
-        log.info(f"  [{commodity_id}] ✓ {n} rows loaded")
+        log.info(f"  [{commodity_id}] ✓ {n} rows loaded ({time_range} scrape)")
         return True
     except Exception as e:
         log.error(f"  [{commodity_id}] ✗ FAILED: {e}")
@@ -296,8 +389,12 @@ def process_commodity(scr, commodity_id: str, te_slug: str, name: str,
 
 
 def main():
-    # Optional: filter to specific commodity_ids passed as CLI args
-    filter_ids = set(sys.argv[1:]) if len(sys.argv) > 1 else set()
+    args = sys.argv[1:]
+    force_backfill = "--backfill" in args
+    if force_backfill:
+        args.remove("--backfill")
+
+    filter_ids = set(args) if args else set()
     target = [c for c in COMMODITIES if not filter_ids or c[0] in filter_ids]
 
     if not target:
@@ -314,7 +411,8 @@ def main():
 
     for i, (commodity_id, te_slug, name, category, unit, notes) in enumerate(target, 1):
         log.info(f"\n[{i}/{len(target)}] {name} ({commodity_id})")
-        ok = process_commodity(scr, commodity_id, te_slug, name, category, unit, notes)
+        ok = process_commodity(scr, commodity_id, te_slug, name, category, unit, notes,
+                               force_backfill=force_backfill)
         (succeeded if ok else failed).append(commodity_id)
         time.sleep(1)  # brief pause between scrapes
 
