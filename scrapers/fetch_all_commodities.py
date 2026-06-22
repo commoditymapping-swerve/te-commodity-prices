@@ -31,48 +31,21 @@ import pandas as pd
 from dotenv import load_dotenv
 from supabase import create_client
 
-# ── Chrome binary path patch (macOS + Linux/CI) ──────────────────────────────
-_CHROME_PATHS = {
-    "darwin": [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    ],
-    "linux": [
-        # GitHub Actions — browser-actions/setup-chrome installs here
-        "/opt/hostedtoolcache/setup-chrome/chromium/stable/x64/chrome",
-        "/usr/bin/google-chrome",
-        "/usr/bin/chromium-browser",
-        "/usr/bin/chromium",
-    ],
-}
-
-_chrome_binary = None
-for _p in _CHROME_PATHS.get(sys.platform, []):
-    if os.path.exists(_p):
-        _chrome_binary = _p
-        break
-
-if _chrome_binary:
+# ── macOS Chrome path patch ──────────────────────────────────────────────────
+if sys.platform == "darwin":
     from selenium.webdriver.chrome.options import Options as _ChromeOptions
     _orig_binary_setter = _ChromeOptions.binary_location.fset  # type: ignore
 
-    def _patched_binary_setter(self, value):
-        _orig_binary_setter(self, _chrome_binary)  # type: ignore
+    def _mac_binary_setter(self, value):
+        _orig_binary_setter(
+            self,
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        )
 
     _ChromeOptions.binary_location = property(  # type: ignore
         _ChromeOptions.binary_location.fget,
-        _patched_binary_setter,
+        _mac_binary_setter,
     )
-
-# ── tedata CI fix ────────────────────────────────────────────────────────────
-# tedata.__init__ calls os.getlogin() at import time which raises OSError in
-# headless/CI environments (no controlling terminal). Patch it first.
-_orig_getlogin = os.getlogin
-def _safe_getlogin():
-    try:
-        return _orig_getlogin()
-    except OSError:
-        return os.environ.get("USER", os.environ.get("LOGNAME", "runner"))
-os.getlogin = _safe_getlogin  # type: ignore
 
 import tedata as ted  # noqa: E402
 
